@@ -1,10 +1,128 @@
-import { Project, SessionMeta, TokenUsage, Message, ContentBlock, ConversationData } from '@/types';
+import { Project, Provider, SessionMeta, TokenUsage, Message, ContentBlock, ConversationData } from '@/types';
 import {
   buildCodexMessages,
   codexMessageText,
   parseCodexSessionMeta,
 } from '@/lib/codex-shared';
 import { extractClaudeTitle } from '@/lib/claude-title';
+import {
+  type CachedSessionMetaRecord,
+  loadProviderMetaCache,
+  makeMetaCacheKey,
+  META_CACHE_SCHEMA_VERSION,
+  saveProviderMetaCache,
+} from '@/lib/meta-cache';
+
+const READ_CONCURRENCY = 6;
+
+export interface LoadProjectsProgress {
+  loaded: number;
+  total: number;
+}
+
+export interface LoadProjectsOptions {
+  onProgress?: (progress: LoadProjectsProgress) => void;
+  isCancelled?: () => boolean;
+}
+
+interface MemoryMetaEntry {
+  mtimeMs: number;
+  size: number;
+  workspaceKey?: string;
+  meta: SessionMeta;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  isCancelled?: () => boolean,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!isCancelled?.()) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) break;
+        await worker(items[index]);
+      }
+    }),
+  );
+}
+
+async function resolveCachedMeta(params: {
+  provider: Provider;
+  memCache: Map<string, MemoryMetaEntry>;
+  persistedCache: Map<string, CachedSessionMetaRecord>;
+  validKeys: Set<string>;
+  dirtyUpdates: CachedSessionMetaRecord[];
+  memKey: string;
+  file: File;
+  workspaceKey?: string;
+  parse: (content: string) => SessionMeta;
+}): Promise<SessionMeta> {
+  const {
+    provider,
+    memCache,
+    persistedCache,
+    validKeys,
+    dirtyUpdates,
+    memKey,
+    file,
+    workspaceKey,
+    parse,
+  } = params;
+  const cacheKey = makeMetaCacheKey(provider, memKey);
+  validKeys.add(cacheKey);
+
+  const memHit = memCache.get(memKey);
+  if (
+    memHit
+    && memHit.mtimeMs === file.lastModified
+    && memHit.size === file.size
+    && memHit.workspaceKey === workspaceKey
+  ) {
+    return memHit.meta;
+  }
+
+  const persistedHit = persistedCache.get(cacheKey);
+  if (
+    persistedHit
+    && persistedHit.mtimeMs === file.lastModified
+    && persistedHit.size === file.size
+    && persistedHit.workspaceKey === workspaceKey
+  ) {
+    memCache.set(memKey, {
+      mtimeMs: file.lastModified,
+      size: file.size,
+      workspaceKey,
+      meta: persistedHit.meta,
+    });
+    return persistedHit.meta;
+  }
+
+  const meta = parse(await file.text());
+  memCache.set(memKey, {
+    mtimeMs: file.lastModified,
+    size: file.size,
+    workspaceKey,
+    meta,
+  });
+  dirtyUpdates.push({
+    cacheKey,
+    provider,
+    schemaVersion: META_CACHE_SCHEMA_VERSION,
+    mtimeMs: file.lastModified,
+    size: file.size,
+    workspaceKey,
+    meta,
+  });
+  return meta;
+}
 
 function emptyUsage(): TokenUsage {
   return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 };
@@ -80,40 +198,91 @@ function parseSessionMeta(projectId: string, sessionId: string, content: string)
 }
 
 // Cache parsed session metadata keyed by "<dir>/<file>", invalidated by the
-// File's lastModified. getFile() is cheap; reading + parsing text() is not, so
-// this lets polling getAllProjects() skip unchanged files.
-const metaCache = new Map<string, { mtimeMs: number; meta: SessionMeta }>();
+// File's lastModified and size. getFile() is cheap; reading + parsing text() is
+// not, so this lets polling and reloads skip unchanged files.
+const metaCache = new Map<string, MemoryMetaEntry>();
+const codexMetaCache = new Map<string, MemoryMetaEntry>();
+const geminiMetaCache = new Map<string, MemoryMetaEntry>();
 
-async function getSessionMetaCached(
-  dirName: string,
-  fileName: string,
-  sessionId: string,
-  file: File,
-): Promise<SessionMeta> {
-  const key = `${dirName}/${fileName}`;
-  const hit = metaCache.get(key);
-  if (hit && hit.mtimeMs === file.lastModified) return hit.meta;
-  const meta = parseSessionMeta(dirName, sessionId, await file.text());
-  metaCache.set(key, { mtimeMs: file.lastModified, meta });
-  return meta;
+export function clearInMemoryMetaCache(): void {
+  metaCache.clear();
+  codexMetaCache.clear();
+  geminiMetaCache.clear();
 }
 
-export async function getAllProjects(dirHandle: FileSystemDirectoryHandle): Promise<Project[]> {
-  const projects: Project[] = [];
+export async function getAllProjects(
+  dirHandle: FileSystemDirectoryHandle,
+  options?: LoadProjectsOptions,
+): Promise<Project[]> {
+  const persistedPromise = loadProviderMetaCache('claude');
+  const entries: Array<{
+    dirName: string;
+    fileName: string;
+    sessionId: string;
+    fileHandle: FileSystemFileHandle;
+  }> = [];
 
   for await (const [dirName, projectHandle] of dirHandle.entries()) {
+    if (options?.isCancelled?.()) return [];
     if (projectHandle.kind !== 'directory') continue;
 
-    const sessions: SessionMeta[] = [];
-
     for await (const [fileName, fileHandle] of (projectHandle as FileSystemDirectoryHandle).entries()) {
+      if (options?.isCancelled?.()) return [];
       if (fileHandle.kind !== 'file' || !fileName.endsWith('.jsonl')) continue;
-
-      const file = await (fileHandle as FileSystemFileHandle).getFile();
-      const sessionId = fileName.replace(/\.jsonl$/, '');
-      sessions.push(await getSessionMetaCached(dirName, fileName, sessionId, file));
+      entries.push({
+        dirName,
+        fileName,
+        sessionId: fileName.replace(/\.jsonl$/, ''),
+        fileHandle: fileHandle as FileSystemFileHandle,
+      });
     }
+  }
 
+  const persistedCache = await persistedPromise;
+  if (options?.isCancelled?.()) return [];
+
+  const total = entries.length;
+  let loaded = 0;
+  options?.onProgress?.({ loaded: 0, total });
+
+  const sessionsByDir = new Map<string, SessionMeta[]>();
+  const validKeys = new Set<string>();
+  const dirtyUpdates: CachedSessionMetaRecord[] = [];
+
+  await runWithConcurrency(
+    entries,
+    READ_CONCURRENCY,
+    async (entry) => {
+      const file = await entry.fileHandle.getFile();
+      if (options?.isCancelled?.()) return;
+
+      const fileKey = `${entry.dirName}/${entry.fileName}`;
+      const meta = await resolveCachedMeta({
+        provider: 'claude',
+        memCache: metaCache,
+        persistedCache,
+        validKeys,
+        dirtyUpdates,
+        memKey: fileKey,
+        file,
+        parse: (content) => parseSessionMeta(entry.dirName, entry.sessionId, content),
+      });
+
+      const list = sessionsByDir.get(entry.dirName) ?? [];
+      list.push(meta);
+      sessionsByDir.set(entry.dirName, list);
+
+      loaded += 1;
+      options?.onProgress?.({ loaded, total });
+    },
+    options?.isCancelled,
+  );
+
+  if (options?.isCancelled?.()) return [];
+  await saveProviderMetaCache('claude', dirtyUpdates, validKeys);
+
+  const projects: Project[] = [];
+  for (const [dirName, sessions] of sessionsByDir) {
     if (sessions.length === 0) continue;
 
     sessions.sort((a, b) => b.endTime.localeCompare(a.endTime));
@@ -325,27 +494,54 @@ async function getCodexFileHandleById(
   }
 }
 
-const codexMetaCache = new Map<string, { mtimeMs: number; meta: SessionMeta }>();
+export async function getCodexAllProjects(
+  dirHandle: FileSystemDirectoryHandle,
+  options?: LoadProjectsOptions,
+): Promise<Project[]> {
+  const [sessionFiles, persistedCache] = await Promise.all([
+    walkCodexJsonl(dirHandle),
+    loadProviderMetaCache('codex'),
+  ]);
+  if (options?.isCancelled?.()) return [];
 
-async function getCodexSessionMetaCached(sessionId: string, file: File): Promise<SessionMeta> {
-  const hit = codexMetaCache.get(sessionId);
-  if (hit && hit.mtimeMs === file.lastModified) return hit.meta;
-  const meta = parseCodexSessionMeta(sessionId, await file.text(), file.lastModified);
-  codexMetaCache.set(sessionId, { mtimeMs: file.lastModified, meta });
-  return meta;
-}
+  const total = sessionFiles.length;
+  let loaded = 0;
+  options?.onProgress?.({ loaded: 0, total });
 
-export async function getCodexAllProjects(dirHandle: FileSystemDirectoryHandle): Promise<Project[]> {
-  const sessionFiles = await walkCodexJsonl(dirHandle);
   const byProject = new Map<string, SessionMeta[]>();
+  const validKeys = new Set<string>();
+  const dirtyUpdates: CachedSessionMetaRecord[] = [];
 
-  for (const sessionFile of sessionFiles) {
-    const file = await sessionFile.handle.getFile();
-    const session = await getCodexSessionMetaCached(sessionFile.id, file);
-    const sessions = byProject.get(session.projectId) || [];
-    sessions.push(session);
-    byProject.set(session.projectId, sessions);
-  }
+  await runWithConcurrency(
+    sessionFiles,
+    READ_CONCURRENCY,
+    async (sessionFile) => {
+      const file = await sessionFile.handle.getFile();
+      if (options?.isCancelled?.()) return;
+
+      const session = await resolveCachedMeta({
+        provider: 'codex',
+        memCache: codexMetaCache,
+        persistedCache,
+        validKeys,
+        dirtyUpdates,
+        memKey: sessionFile.id,
+        file,
+        parse: (content) => parseCodexSessionMeta(sessionFile.id, content, file.lastModified),
+      });
+
+      const sessions = byProject.get(session.projectId) || [];
+      sessions.push(session);
+      byProject.set(session.projectId, sessions);
+
+      loaded += 1;
+      options?.onProgress?.({ loaded, total });
+    },
+    options?.isCancelled,
+  );
+
+  if (options?.isCancelled?.()) return [];
+  await saveProviderMetaCache('codex', dirtyUpdates, validKeys);
 
   const projects: Project[] = [];
   for (const [projectId, sessions] of byProject) {
@@ -484,7 +680,11 @@ export function parseGeminiSession(projectId: string, sessionId: string, rawData
   return { session: sessionMeta, messages, mtimeMs };
 }
 
-export async function getGeminiAllProjects(dirHandle: FileSystemDirectoryHandle): Promise<Project[]> {
+export async function getGeminiAllProjects(
+  dirHandle: FileSystemDirectoryHandle,
+  options?: LoadProjectsOptions,
+): Promise<Project[]> {
+  const persistedPromise = loadProviderMetaCache('gemini');
   const sessionToWorkspace = new Map<string, string>();
   try {
     const historyHandle = await dirHandle.getFileHandle('history.jsonl');
@@ -497,9 +697,11 @@ export async function getGeminiAllProjects(dirHandle: FileSystemDirectoryHandle)
         if (parsed.conversationId && parsed.workspace) {
           sessionToWorkspace.set(parsed.conversationId, parsed.workspace);
         }
-      } catch (e) {}
+      } catch {}
     }
-  } catch (e) {}
+  } catch {}
+
+  if (options?.isCancelled?.()) return [];
 
   let brainHandle: FileSystemDirectoryHandle;
   try {
@@ -508,33 +710,70 @@ export async function getGeminiAllProjects(dirHandle: FileSystemDirectoryHandle)
     return [];
   }
 
-  const byProject = new Map<string, SessionMeta[]>();
-
+  const sessionDirs: Array<{ name: string; handle: FileSystemDirectoryHandle }> = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   for await (const [name, handle] of (brainHandle as any).entries()) {
+    if (options?.isCancelled?.()) return [];
     if (handle.kind === 'directory' && name !== 'scratch') {
+      sessionDirs.push({ name, handle: handle as FileSystemDirectoryHandle });
+    }
+  }
+
+  const persistedCache = await persistedPromise;
+  if (options?.isCancelled?.()) return [];
+
+  const total = sessionDirs.length;
+  let loaded = 0;
+  options?.onProgress?.({ loaded: 0, total });
+
+  const byProject = new Map<string, SessionMeta[]>();
+  const validKeys = new Set<string>();
+  const dirtyUpdates: CachedSessionMetaRecord[] = [];
+
+  await runWithConcurrency(
+    sessionDirs,
+    READ_CONCURRENCY,
+    async (entry) => {
       try {
-        const sysHandle = await handle.getDirectoryHandle('.system_generated');
+        const sysHandle = await entry.handle.getDirectoryHandle('.system_generated');
         const logsHandle = await sysHandle.getDirectoryHandle('logs');
         const transcriptHandle = await logsHandle.getFileHandle('transcript.jsonl');
         const file = await transcriptHandle.getFile();
-        
-        // Only read metadata
-        // For performance, we parse the whole file since we don't have a cheap metadata cache yet,
-        // but we can optimize this later if needed.
-        const content = await file.text();
-        const workspacePath = sessionToWorkspace.get(name) || 'ungrouped';
-        const projectId = workspacePath === 'ungrouped' ? 'ungrouped' : workspacePath.split(/[\\/]/).pop() || 'ungrouped';
-        
-        const { session } = parseGeminiSession(projectId, name, content, file.lastModified);
-        
+        if (options?.isCancelled?.()) return;
+
+        const workspacePath = sessionToWorkspace.get(entry.name) || 'ungrouped';
+        const projectId = workspacePath === 'ungrouped'
+          ? 'ungrouped'
+          : workspacePath.split(/[\\/]/).pop() || 'ungrouped';
+
+        const session = await resolveCachedMeta({
+          provider: 'gemini',
+          memCache: geminiMetaCache,
+          persistedCache,
+          validKeys,
+          dirtyUpdates,
+          memKey: entry.name,
+          file,
+          workspaceKey: projectId,
+          parse: (content) => parseGeminiSession(projectId, entry.name, content, file.lastModified).session,
+        });
+
         if (!byProject.has(projectId)) byProject.set(projectId, []);
         byProject.get(projectId)!.push(session);
-      } catch (e) {
+      } catch {
         // Not a valid session or missing transcript
+      } finally {
+        if (!options?.isCancelled?.()) {
+          loaded += 1;
+          options?.onProgress?.({ loaded, total });
+        }
       }
-    }
-  }
+    },
+    options?.isCancelled,
+  );
+
+  if (options?.isCancelled?.()) return [];
+  await saveProviderMetaCache('gemini', dirtyUpdates, validKeys);
 
   const projects: Project[] = [];
   for (const [projectId, sessions] of byProject.entries()) {

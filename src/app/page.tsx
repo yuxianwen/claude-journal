@@ -79,7 +79,7 @@ function FolderPicker() {
 }
 
 export default function Home() {
-  const { projects, loading, hasFolder, isLocal, provider, assistantName } = useFolderContext();
+  const { projects, loading, loadingProgress, hasFolder, isLocal, provider, assistantName } = useFolderContext();
   const { t } = useI18n();
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -189,8 +189,21 @@ export default function Home() {
       {!showPicker && (
         <div className={`fixed md:relative inset-y-0 left-0 z-50 h-full w-72 flex-shrink-0 overflow-hidden transition-all duration-300 ease-in-out ${sidebarOpen ? 'translate-x-0 md:ml-0' : '-translate-x-full md:translate-x-0 md:-ml-72'}`}>
           {loading ? (
-            <div className="w-72 bg-gray-900 border-r border-gray-800 h-full flex items-center justify-center">
+            <div className="w-72 bg-gray-900 border-r border-gray-800 h-full flex flex-col items-center justify-center gap-2">
               <div className="text-gray-600 text-xs animate-pulse">{t('convLoading')}</div>
+              {loadingProgress && loadingProgress.total > 0 && (
+                <>
+                  <div className="text-[11px] text-gray-500 tabular-nums">
+                    {loadingProgress.loaded} / {loadingProgress.total}
+                  </div>
+                  <div className="w-36 h-1 bg-gray-800 rounded-full overflow-hidden">
+                    <div
+                      className="bg-blue-500 h-full transition-all duration-150"
+                      style={{ width: `${Math.round((loadingProgress.loaded / loadingProgress.total) * 100)}%` }}
+                    />
+                  </div>
+                </>
+              )}
             </div>
           ) : hasFolder ? (
             <Sidebar
@@ -260,8 +273,21 @@ export default function Home() {
             onToggleFilter={toggleFilter}
           />
         ) : loading ? (
-          <div className="flex-1 flex items-center justify-center">
+          <div className="flex-1 flex flex-col items-center justify-center gap-2.5">
             <div className="text-gray-500 text-sm animate-pulse">{t('convLoading')}</div>
+            {loadingProgress && loadingProgress.total > 0 && (
+              <>
+                <div className="text-xs text-gray-500 tabular-nums">
+                  {loadingProgress.loaded} / {loadingProgress.total}
+                </div>
+                <div className="w-36 h-1 bg-gray-800 rounded-full overflow-hidden">
+                  <div
+                    className="bg-blue-500 h-full transition-all duration-150"
+                    style={{ width: `${Math.round((loadingProgress.loaded / loadingProgress.total) * 100)}%` }}
+                  />
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <div className="flex-1 flex items-center justify-center">

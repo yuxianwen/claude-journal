@@ -9,6 +9,7 @@ import {
   getSession,
   getGeminiAllProjects,
   getGeminiSession,
+  type LoadProjectsProgress,
 } from '@/lib/fs-reader';
 import {
   clearHandle,
@@ -44,6 +45,7 @@ function isLocalEnv() {
 interface FolderContextType {
   projects: Project[];
   loading: boolean;
+  loadingProgress: LoadProjectsProgress | null;
   error: string;
   folderIssue: FolderIssue;
   hasFolder: boolean;
@@ -79,6 +81,7 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
   const folderOperationRef = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingProgress, setLoadingProgress] = useState<LoadProjectsProgress | null>(null);
   const [error, setError] = useState('');
   const [folderIssue, setFolderIssue] = useState<FolderIssue>(null);
   const [hasFolder, setHasFolder] = useState(false);
@@ -120,6 +123,7 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
   const loadFromApi = useCallback(async (targetProvider: Provider) => {
     const operationId = ++folderOperationRef.current;
     setLoading(true);
+    setLoadingProgress(null);
     setError('');
     setFolderIssue(null);
     sourceIdRef.current = LOCAL_SOURCE_ID;
@@ -148,12 +152,24 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
   ): Promise<boolean> => {
     if (!isCurrentFolderOperation(operationId, targetProvider)) return false;
     setLoading(true);
+    setLoadingProgress(null);
     setError('');
     setFolderIssue(null);
+    let lastProgressAt = 0;
+    const isCancelled = () => !isCurrentFolderOperation(operationId, targetProvider);
+    const onProgress = (progress: LoadProjectsProgress) => {
+      if (isCancelled()) return;
+      const now = Date.now();
+      if (progress.loaded === 0 || progress.loaded === progress.total || now - lastProgressAt >= 80) {
+        lastProgressAt = now;
+        setLoadingProgress(progress);
+      }
+    };
     try {
-      const data = targetProvider === 'gemini' ? await getGeminiAllProjects(handle) : targetProvider === 'codex'
-        ? await getCodexAllProjects(handle)
-        : await getAllProjects(handle);
+      const loadOptions = { onProgress, isCancelled };
+      const data = targetProvider === 'gemini' ? await getGeminiAllProjects(handle, loadOptions) : targetProvider === 'codex'
+        ? await getCodexAllProjects(handle, loadOptions)
+        : await getAllProjects(handle, loadOptions);
       if (!isCurrentFolderOperation(operationId, targetProvider)) return false;
       if (data.length === 0) {
         applyProjects([]);
@@ -175,13 +191,17 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
       handleRef.current = null;
       return false;
     } finally {
-      if (isCurrentFolderOperation(operationId, targetProvider)) setLoading(false);
+      if (isCurrentFolderOperation(operationId, targetProvider)) {
+        setLoading(false);
+        setLoadingProgress(null);
+      }
     }
   }, [applyProjects, isCurrentFolderOperation]);
 
   const resetProjectState = useCallback(() => {
     projectsSigRef.current = '';
     setProjects([]);
+    setLoadingProgress(null);
     setHasFolder(false);
     setError('');
     setFolderIssue(null);
@@ -191,12 +211,14 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
   const loadSavedRemoteHandle = useCallback(async (targetProvider: Provider) => {
     const operationId = ++folderOperationRef.current;
     setLoading(true);
+    setLoadingProgress(null);
     sourceIdRef.current = null;
     setSourceId(null);
     const saved = await loadHandle(targetProvider);
     if (!isCurrentFolderOperation(operationId, targetProvider)) return false;
     if (!saved) {
       setLoading(false);
+      setLoadingProgress(null);
       return false;
     }
 
@@ -214,24 +236,14 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
         }
         return loaded;
       }
-      const req = await saved.handle.requestPermission({ mode: 'read' });
-      if (!isCurrentFolderOperation(operationId, targetProvider)) return false;
-      if (req === 'granted') {
-        const loaded = await loadFromHandle(saved.handle, targetProvider, operationId);
-        if (loaded) {
-          handleRef.current = saved.handle;
-          sourceIdRef.current = saved.sourceId;
-          setSourceId(saved.sourceId);
-        } else if (isCurrentFolderOperation(operationId, targetProvider)) {
-          await clearHandle(targetProvider);
-        }
-        return loaded;
-      }
     } catch {
       // A saved handle may require a new user gesture; show the picker instead.
     }
 
-    if (isCurrentFolderOperation(operationId, targetProvider)) setLoading(false);
+    if (isCurrentFolderOperation(operationId, targetProvider)) {
+      setLoading(false);
+      setLoadingProgress(null);
+    }
     return false;
   }, [isCurrentFolderOperation, loadFromHandle]);
 
@@ -458,7 +470,7 @@ export function FolderProvider({ children }: { children: React.ReactNode }) {
   }, [isLocal, projects, sourceId]);
 
   return (
-    <FolderContext.Provider value={{ projects, loading, error, folderIssue, hasFolder, isLocal, supportsDirectoryPicker, provider, assistantName, sourceId, setProvider, pickFolder, changeFolder, reload, getSessionData, search }}>
+    <FolderContext.Provider value={{ projects, loading, loadingProgress, error, folderIssue, hasFolder, isLocal, supportsDirectoryPicker, provider, assistantName, sourceId, setProvider, pickFolder, changeFolder, reload, getSessionData, search }}>
       {children}
     </FolderContext.Provider>
   );

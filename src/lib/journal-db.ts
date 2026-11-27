@@ -1,10 +1,12 @@
 export const JOURNAL_DB_NAME = 'claude-journal';
-export const JOURNAL_DB_VERSION = 3;
+export const JOURNAL_DB_VERSION = 4;
 
 export const HANDLES_STORE_NAME = 'handles';
 export const ANNOTATIONS_STORE_NAME = 'annotations';
 export const SEARCH_DOCUMENTS_STORE_NAME = 'searchDocuments';
 export const SEARCH_DOCUMENTS_SOURCE_PROVIDER_INDEX = 'bySourceAndProvider';
+export const SESSION_META_CACHE_STORE_NAME = 'sessionMetaCache';
+export const SESSION_META_CACHE_PROVIDER_INDEX = 'byProvider';
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
@@ -35,6 +37,16 @@ function createDatabaseConnection(): Promise<IDBDatabase> {
         searchDocuments.createIndex(
           SEARCH_DOCUMENTS_SOURCE_PROVIDER_INDEX,
           ['sourceId', 'provider'],
+          { unique: false },
+        );
+      }
+      if (!database.objectStoreNames.contains(SESSION_META_CACHE_STORE_NAME)) {
+        const metaStore = database.createObjectStore(SESSION_META_CACHE_STORE_NAME, {
+          keyPath: 'cacheKey',
+        });
+        metaStore.createIndex(
+          SESSION_META_CACHE_PROVIDER_INDEX,
+          'provider',
           { unique: false },
         );
       }

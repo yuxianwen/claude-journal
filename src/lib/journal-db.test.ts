@@ -13,6 +13,8 @@ import {
   openJournalDB,
   SEARCH_DOCUMENTS_SOURCE_PROVIDER_INDEX,
   SEARCH_DOCUMENTS_STORE_NAME,
+  SESSION_META_CACHE_PROVIDER_INDEX,
+  SESSION_META_CACHE_STORE_NAME,
 } from './journal-db';
 import { loadHandle } from './folder-store';
 
@@ -59,6 +61,12 @@ describe('journal database migration and annotations', () => {
       .objectStore(SEARCH_DOCUMENTS_STORE_NAME);
     expect(searchStore.keyPath).toBe('sessionKey');
     expect(searchStore.indexNames.contains(SEARCH_DOCUMENTS_SOURCE_PROVIDER_INDEX)).toBe(true);
+    expect(database.objectStoreNames.contains(SESSION_META_CACHE_STORE_NAME)).toBe(true);
+    const metaStore = database
+      .transaction(SESSION_META_CACHE_STORE_NAME, 'readonly')
+      .objectStore(SESSION_META_CACHE_STORE_NAME);
+    expect(metaStore.keyPath).toBe('cacheKey');
+    expect(metaStore.indexNames.contains(SESSION_META_CACHE_PROVIDER_INDEX)).toBe(true);
     expect(await readValue(database, HANDLES_STORE_NAME, 'root'))
       .toEqual({ name: 'legacy-handle' });
 
